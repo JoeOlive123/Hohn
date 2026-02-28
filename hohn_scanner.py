@@ -3,7 +3,13 @@
 HOHN PROTOCOL v3.0 — TCI-Style Activist Quality Scanner
 =========================================================
 Two-stage pipeline:
-  Stage 1: FMP quantitative pre-screen (~3000 US equities → candidates)
+  Stage 1: Pre-screen + quantitative quality filter. Only companies passing ALL
+           of the following are passed to Stage 2:
+           • Profitability: ROIC >15%, 5yr avg ROIC >12%, GM >40%, Op margin >15%, ROE >15%
+           • FCF quality: FCF margin >10%, FCF/NI >0.8, Capex/Revenue <10%
+           • Balance sheet: Net Debt/EBITDA <3x, Interest coverage >5x
+           • Size: Market cap >$2B
+           • Growth: Revenue CAGR (3yr) >3%, EPS growth (3yr) >0%
   Stage 2: Claude Opus 4.6 + Extended Thinking forensic analysis per candidate
 
 Usage:
@@ -60,11 +66,11 @@ PRESCREEN = {
     "limit": 3000,  # Cast wide net; quant screen filters aggressively
 }
 
-# Quantitative quality thresholds (applied between FMP screen and Claude analysis)
+# Quantitative quality thresholds (Stage 1: applied before Claude analysis)
 QUANT_SCREEN = {
     # Profitability & Returns
     "min_roic": 15,                  # ROIC > 15% trailing
-    "min_roic_5yr_avg": 12,          # 5yr avg ROIC > 12% (soft/informational)
+    "min_roic_5yr_avg": 12,          # 5yr avg ROIC > 12% (when data available)
     "min_gross_margin": 40,          # Gross margin > 40%
     "min_operating_margin": 15,      # Operating margin > 15%
     "min_roe": 15,                   # ROE > 15%
@@ -361,7 +367,7 @@ def check_quant_criteria(ticker: str, data: dict, market_cap: float = 0) -> dict
     else:
         failures.append("ROIC: no data")
 
-    # ROIC 5yr avg (informational — not a hard gate)
+    # ROIC 5yr avg (hard gate when we have data: ideally > 12%)
     roic_vals = [
         _safe_float(m.get("roic"))
         for m in (km[:5] if isinstance(km, list) else [])
@@ -369,7 +375,10 @@ def check_quant_criteria(ticker: str, data: dict, market_cap: float = 0) -> dict
     ]
     roic_vals = [v * 100 for v in roic_vals if v is not None]
     if roic_vals:
-        metrics["roic_5yr_avg"] = round(sum(roic_vals) / len(roic_vals), 1)
+        roic_5yr_avg = sum(roic_vals) / len(roic_vals)
+        metrics["roic_5yr_avg"] = round(roic_5yr_avg, 1)
+        if roic_5yr_avg < QUANT_SCREEN["min_roic_5yr_avg"]:
+            failures.append(f"ROIC 5yr avg {roic_5yr_avg:.1f}% < {QUANT_SCREEN['min_roic_5yr_avg']}%")
 
     # Gross margin
     gm = _safe_float(r0.get("grossProfitMargin"))
@@ -417,8 +426,12 @@ def check_quant_criteria(ticker: str, data: dict, market_cap: float = 0) -> dict
     else:
         failures.append("FCF margin: no revenue")
 
-    # FCF / Net Income
-    if net_income and net_income > 0:
+    # FCF / Net Income (earnings backed by cash; require positive net income)
+    if net_income is None:
+        failures.append("FCF/NI: no net income data")
+    elif net_income <= 0:
+        failures.append("FCF/NI: net income not positive (earnings must be backed by cash)")
+    else:
         fcf_ni = fcf / net_income
         metrics["fcf_to_net_income"] = round(fcf_ni, 2)
         if fcf_ni < QUANT_SCREEN["min_fcf_to_net_income"]:
